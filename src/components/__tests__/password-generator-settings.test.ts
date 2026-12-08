@@ -1,5 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { loadSettings } from '../PasswordGenerator';
+import {
+  loadSettings,
+  countEnabledCharacterClasses,
+  toggleCharacterClass,
+  parseNumericInput,
+  clampNumericInput,
+  shouldIgnoreKeyboardShortcut,
+} from '../PasswordGenerator';
 import {
   DEFAULT_PASSWORD_LENGTH,
   DEFAULT_PASSPHRASE_WORD_COUNT,
@@ -13,9 +20,15 @@ type LocalStorageMock = {
   clear: () => void;
 };
 
-const originalWindow = 'window' in globalThis ? globalThis.window : undefined;
+type TestGlobal = typeof globalThis & {
+  window?: Window & typeof globalThis;
+  localStorage?: Storage;
+};
+
+const testGlobal = globalThis as unknown as TestGlobal;
+const originalWindow = 'window' in globalThis ? testGlobal.window : undefined;
 const originalLocalStorage =
-  'localStorage' in globalThis ? globalThis.localStorage : undefined;
+  'localStorage' in globalThis ? testGlobal.localStorage : undefined;
 
 function mockLocalStorage(value: string | null): LocalStorageMock {
   return {
@@ -27,9 +40,8 @@ function mockLocalStorage(value: string | null): LocalStorageMock {
 }
 
 function installStorage(value: string | null) {
-  (globalThis as typeof globalThis & { window: Window }).window = {} as Window;
-  (globalThis as typeof globalThis & { localStorage: LocalStorageMock }).localStorage =
-    mockLocalStorage(value);
+  testGlobal.window = {} as Window & typeof globalThis;
+  testGlobal.localStorage = mockLocalStorage(value) as unknown as Storage;
 }
 
 describe('loadSettings', () => {
@@ -39,20 +51,19 @@ describe('loadSettings', () => {
 
   afterEach(() => {
     if (typeof originalWindow === 'undefined') {
-      delete (globalThis as { window?: Window }).window;
+      delete testGlobal.window;
     } else {
-      (globalThis as typeof globalThis & { window: Window }).window = originalWindow;
+      testGlobal.window = originalWindow;
     }
     if (typeof originalLocalStorage === 'undefined') {
-      delete (globalThis as { localStorage?: Storage }).localStorage;
+      delete testGlobal.localStorage;
     } else {
-      (globalThis as typeof globalThis & { localStorage: Storage }).localStorage =
-        originalLocalStorage;
+      testGlobal.localStorage = originalLocalStorage;
     }
   });
 
   it('returns defaults when window is undefined', () => {
-    delete (globalThis as { window?: Window }).window;
+    delete testGlobal.window;
     const settings = loadSettings();
     expect(settings.length).toBe(DEFAULT_PASSWORD_LENGTH);
     expect(settings.mode).toBe('password');
@@ -103,6 +114,26 @@ describe('loadSettings', () => {
     expect(settings.addDigit).toBe(false);
   });
 
+  it('falls back to default character classes when all stored classes are disabled', () => {
+    installStorage(
+      JSON.stringify({
+        include: {
+          lowercase: false,
+          uppercase: false,
+          digits: false,
+          symbols: false,
+        },
+      })
+    );
+    const settings = loadSettings();
+    expect(settings.include).toEqual({
+      lowercase: true,
+      uppercase: true,
+      digits: true,
+      symbols: false,
+    });
+  });
+
   it('accepts valid stored values', () => {
     installStorage(
       JSON.stringify({
@@ -137,6 +168,14 @@ describe('loadSettings', () => {
     expect(settings.addSymbol).toBe(true);
   });
 
+  it('preserves empty separator and truncates multi-character stored separator', () => {
+    installStorage(JSON.stringify({ separator: '' }));
+    expect(loadSettings().separator).toBe('');
+
+    installStorage(JSON.stringify({ separator: '--' }));
+    expect(loadSettings().separator).toBe('-');
+  });
+
   it('falls back to default separator when stored value is invalid', () => {
     installStorage(
       JSON.stringify({
@@ -155,5 +194,91 @@ describe('loadSettings', () => {
     );
     const settings = loadSettings();
     expect(settings.capitalization).toBe('none');
+  });
+});
+
+describe('character class toggling', () => {
+  it('counts enabled classes accurately', () => {
+    expect(
+      countEnabledCharacterClasses({
+        lowercase: true,
+        uppercase: false,
+        digits: true,
+        symbols: false,
+      })
+    ).toBe(2);
+  });
+
+  it('allows disabling a class when another class remains enabled', () => {
+    const next = toggleCharacterClass(
+      { lowercase: true, uppercase: true, digits: false, symbols: false },
+      'lowercase',
+      false
+    );
+    expect(next).toEqual({
+      lowercase: false,
+      uppercase: true,
+      digits: false,
+      symbols: false,
+    });
+  });
+
+  it('prevents disabling the last enabled character class', () => {
+    const initial = {
+      lowercase: false,
+      uppercase: false,
+      digits: false,
+      symbols: true,
+    };
+    const next = toggleCharacterClass(initial, 'symbols', false);
+    expect(next).toBe(initial);
+    expect(next.symbols).toBe(true);
+  });
+});
+
+describe('numeric input helpers', () => {
+  it('parses only in-range integers while typing', () => {
+    expect(parseNumericInput('', 8, 128)).toBeNull();
+    expect(parseNumericInput('2', 8, 128)).toBeNull();
+    expect(parseNumericInput('129', 8, 128)).toBeNull();
+    expect(parseNumericInput('12.5', 8, 128)).toBeNull();
+    expect(parseNumericInput('abc', 8, 128)).toBeNull();
+    expect(parseNumericInput('8', 8, 128)).toBe(8);
+    expect(parseNumericInput('24', 8, 128)).toBe(24);
+    expect(parseNumericInput('128', 8, 128)).toBe(128);
+  });
+
+  it('clamps out-of-range integers and falls back on empty/invalid blur values', () => {
+    expect(clampNumericInput('5', 8, 128, 20)).toBe(8);
+    expect(clampNumericInput('500', 8, 128, 20)).toBe(128);
+    expect(clampNumericInput('32', 8, 128, 20)).toBe(32);
+    expect(clampNumericInput('', 8, 128, 20)).toBe(20);
+    expect(clampNumericInput('abc', 8, 128, 20)).toBe(20);
+  });
+});
+
+describe('shouldIgnoreKeyboardShortcut', () => {
+  it('ignores events with browser modifier keys or IME composition', () => {
+    expect(shouldIgnoreKeyboardShortcut({ metaKey: true, target: { tagName: 'BODY' } })).toBe(true);
+    expect(shouldIgnoreKeyboardShortcut({ ctrlKey: true, target: { tagName: 'BODY' } })).toBe(true);
+    expect(shouldIgnoreKeyboardShortcut({ altKey: true, target: { tagName: 'BODY' } })).toBe(true);
+    expect(shouldIgnoreKeyboardShortcut({ isComposing: true, target: { tagName: 'BODY' } })).toBe(
+      true
+    );
+  });
+
+  it('ignores events targeting form inputs and editable elements', () => {
+    expect(shouldIgnoreKeyboardShortcut({ target: { tagName: 'INPUT' } })).toBe(true);
+    expect(shouldIgnoreKeyboardShortcut({ target: { tagName: 'TEXTAREA' } })).toBe(true);
+    expect(shouldIgnoreKeyboardShortcut({ target: { tagName: 'SELECT' } })).toBe(true);
+    expect(
+      shouldIgnoreKeyboardShortcut({ target: { tagName: 'DIV', isContentEditable: true } })
+    ).toBe(true);
+  });
+
+  it('allows plain shortcuts on non-input targets', () => {
+    expect(shouldIgnoreKeyboardShortcut({ target: { tagName: 'BODY' } })).toBe(false);
+    expect(shouldIgnoreKeyboardShortcut({ target: { tagName: 'BUTTON' } })).toBe(false);
+    expect(shouldIgnoreKeyboardShortcut({ target: null })).toBe(false);
   });
 });
